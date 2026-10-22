@@ -1,0 +1,29 @@
+{
+  "schema_version": "0.1",
+  "run_id": "synthetic-fixture-001",
+  "case_kind": "synthetic",
+  "description": "Hand-authored dimensionless fixture for manifest/integrity testing only.",
+  "software": [
+    {
+      "name": "fixture-format",
+      "version": "1"
+    }
+  ],
+  "status": {
+    "RUNTIME_SUCCESS": "PASS",
+    "SCIENTIFIC_VALIDATION": "NOT_VALIDATED",
+    "REPRODUCTION_STATUS": "NOT_ATTEMPTED"
+  },
+  "artifacts": [
+    {
+      "path": "observations.csv",
+      "sha256": "1642d07a77005131bc8b8b542da2094559b3d28d03dbc2d7ce0b73dd9529d850",
+      "role": "synthetic-fixture"
+    }
+  ],
+  "limitations": [
+    "No CFD solver was used.",
+    "Sample index is not physical time.",
+    "No paper-level validation or reproduction is claimed."
+  ]
+}

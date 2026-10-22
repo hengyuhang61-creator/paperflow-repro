@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PaperFlow Repro run manifest 0.1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "run_id", "case_kind", "description", "software", "status", "artifacts", "limitations"],
+  "properties": {
+    "schema_version": {"const": "0.1"},
+    "run_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,79}$"},
+    "case_kind": {"enum": ["synthetic", "research"]},
+    "description": {"type": "string", "minLength": 1},
+    "software": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["name", "version"],
+        "properties": {
+          "name": {"type": "string", "minLength": 1},
+          "version": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "status": {
+      "type": "object", "additionalProperties": false,
+      "required": ["RUNTIME_SUCCESS", "SCIENTIFIC_VALIDATION", "REPRODUCTION_STATUS"],
+      "properties": {
+        "RUNTIME_SUCCESS": {"enum": ["NOT_RUN", "PASS", "FAIL", "UNKNOWN"]},
+        "SCIENTIFIC_VALIDATION": {"enum": ["NOT_VALIDATED", "INCOMPLETE", "VALIDATED", "FAILED"]},
+        "REPRODUCTION_STATUS": {"enum": ["NOT_ATTEMPTED", "IN_PROGRESS", "REPRODUCED", "FAILED", "INSUFFICIENT_EVIDENCE"]}
+      }
+    },
+    "artifacts": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["path", "sha256", "role"],
+        "properties": {
+          "path": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$", "not": {"pattern": "[\\r\\n]"}},
+          "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+          "role": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "limitations": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}
+  },
+  "allOf": [{
+    "if": {"properties": {"case_kind": {"const": "synthetic"}}},
+    "then": {"properties": {"status": {"properties": {
+      "SCIENTIFIC_VALIDATION": {"const": "NOT_VALIDATED"},
+      "REPRODUCTION_STATUS": {"const": "NOT_ATTEMPTED"}
+    }}}}
+  }]
+}

@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77,<83"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paperflow-repro"
+version = "0.1.0"
+description = "Provenance-first manifests for reproducible CFD-to-model research workflows"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+authors = [{name = "PaperFlow Repro contributors"}]
+dependencies = ["jsonschema>=4.23,<5"]
+
+[project.urls]
+Repository = "https://github.com/hengyuhang61-creator/paperflow-repro"
+Issues = "https://github.com/hengyuhang61-creator/paperflow-repro/issues"
+
+[project.scripts]
+paperflow-repro = "paperflow_repro.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+paperflow_repro = ["run.schema.json"]
