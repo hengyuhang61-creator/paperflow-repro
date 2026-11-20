@@ -1,0 +1,596 @@
+From b93420242e03538ed7d63c1cdb214c135c1e4cd9 Mon Sep 17 00:00:00 2001
+From: hengyuhang61-creator
+ <329632385+hengyuhang61-creator@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 10:18:53 +0300
+Subject: [PATCH] Require full support for 1D profile validation by default
+
+---
+ docs/comparison-methodology.md |  21 +++--
+ tools/cfdvv/cli.py             |  66 ++++++--------
+ tools/cfdvv/compare.py         | 140 ++++++++++++++++++++----------
+ tools/cfdvv/gci.py             |   2 +
+ tools/tests/test_coverage.py   | 152 +++++++++++++++++++++++++++++++++
+ 5 files changed, 294 insertions(+), 87 deletions(-)
+ create mode 100644 tools/tests/test_coverage.py
+
+diff --git a/docs/comparison-methodology.md b/docs/comparison-methodology.md
+index e99cdff..3daca59 100644
+--- a/docs/comparison-methodology.md
++++ b/docs/comparison-methodology.md
+@@ -38,16 +38,27 @@ Normalized by the reference magnitude --- useful when comparing quantities of di
+ 
+ ## Point Matching
+ 
+-Computed and reference points are matched by nearest-neighbor coordinates. If grids are identical --- direct comparison. If grids differ --- interpolation is NOT performed (the user should output results at reference points or use `--auto-generate` for analytical cases).
++Computed and reference points are matched by coordinate. If the grids are identical, the values are compared directly.
++
++- **1-D profiles** (exactly one varying coordinate on each side): the computed profile is linearly interpolated onto the reference coordinates.
++- **2-D / 3-D point clouds**: no interpolation is performed. Each computed point is matched to its nearest reference point within a coordinate tolerance; points without a match are dropped.
++
++### Coordinate coverage
++
++For 1-D profiles the comparison is restricted to the coordinate range spanned by the computed data. Reference points outside that range are excluded, counted, and reported in the result as `n_outside_result_range` and `coverage_ratio`, together with a warning --- the reported norm then applies to the covered region only.
++
++Out-of-range points are never extrapolated. `numpy.interp` clamps them to the nearest endpoint value, which silently compares fabricated data: a solution that simply stops short of the region where it is wrong can otherwise report an error of exactly zero while still claiming full point coverage. If the computed and reference ranges do not overlap at all, the comparison raises an error instead of returning a number.
++
++With a tolerance, partial profile coverage fails by default even if the overlap error is zero. Use `cfdvv compare --allow-partial` or `compare_case(..., allow_partial=True)` to evaluate a tolerance on the overlap explicitly. Without a tolerance the norm is descriptive. Repeated result coordinates have no unique interpolation and raise an error on differing grids. The coverage ratio counts reference samples, not physical length.
+ 
+ ### When you get unexpected errors
+ 
+ If your grid differs from the reference and `--auto-generate` is not used:
+ 
+-- The tool matches each computed point to the nearest reference point.
+-- A warning is shown when point counts differ significantly.
+-- L1/L2 norms will be larger than expected because fewer points are sampled.
+-- **Solution**: either match the reference grid resolution, or use `--auto-generate` to produce reference data on your grid.
++- For 1-D profiles, check `coverage_ratio` in the output: if it is below 1.0, part of the reference profile was not compared.
++- For 2-D/3-D point clouds the tool matches each computed point to the nearest reference point and drops unmatched ones.
++- Sampling fewer points can increase or decrease the norm.
++- **Solution**: either match the reference grid resolution, extend the result data over the full reference range, or use `--auto-generate` to produce reference data on your grid.
+ 
+ ## Grid Convergence Index (GCI)
+ 
+diff --git a/tools/cfdvv/cli.py b/tools/cfdvv/cli.py
+index 57db3cf..9408963 100644
+--- a/tools/cfdvv/cli.py
++++ b/tools/cfdvv/cli.py
+@@ -167,6 +167,7 @@ def validate_command(case: str, cases_root: Optional[str]):
+     default=False,
+     help="Auto-generate analytical solution on result grid.",
+ )
++@click.option("--allow-partial", is_flag=True, help="Apply tolerance only to covered profile points.")
+ def compare_command(
+     case: str,
+     cases_root: Optional[str],
+@@ -178,6 +179,7 @@ def compare_command(
+     output_dir: str,
+     output_json: bool,
+     auto_generate: bool = False,
++    allow_partial: bool = False,
+ ):
+     """Compare user results against reference data for a test case.
+ 
+@@ -194,6 +196,7 @@ def compare_command(
+             norm_type=norm,
+             tolerance=tol,
+             auto_generate=auto_generate,
++            allow_partial=allow_partial,
+         )
+     except ValueError as e:
+         click.secho(f"Error: {e}", fg="red")
+@@ -211,11 +214,15 @@ def compare_command(
+     if plot:
+         _generate_plots(case_dir, result_file, result, output_dir)
+ 
+-    if tol is not None:
++    if tol is not None or (result.get("coverage_complete") is False and result["passed"] is not None):
+         if result["passed"]:
+-            click.secho("\nPASSED", fg="green", bold=True)
++            if not output_json:
++                partial = allow_partial and result.get("coverage_complete") is False
++                label = "PASSED (covered points only)" if partial else "PASSED"
++                click.secho(f"\n{label}", fg="green", bold=True)
+         else:
+-            click.secho("\nFAILED", fg="red", bold=True)
++            if not output_json:
++                click.secho("\nFAILED", fg="red", bold=True)
+             raise SystemExit(1)
+ 
+ 
+@@ -371,33 +378,28 @@ def _print_comparison(result: dict, tol: Optional[float]):
+             line += f" {status:<6}"
+         click.echo(line)
+ 
++    partial = [fr for fr in result.get("field_results", []) if fr.get("n_outside_result_range")]
++    if partial:
++        click.echo()
++        for fr in partial:
++            click.echo(click.style(
++                f"WARNING {fr['field']}: {fr['n_outside_result_range']} of "
++                f"{fr['n_reference_points']} reference points fall outside the result "
++                f"coordinate range {fr['result_coordinate_range']} and were excluded "
++                f"({100.0 * fr['coverage_ratio']:.1f}% coverage). The reported norm "
++                f"applies to the covered region only.",
++                fg="yellow",
++            ))
++
+ 
+ def _generate_plots(case_dir: str, result_file: str, result: dict, output_dir: str):
+     """Generate comparison plots."""
+     from .plot import plot_comparison
+ 
+-    case = load_case_yaml(case_dir)
+-
+-    ref_dir = os.path.join(case_dir, "reference")
+-    ref_type = case["reference"]["type"]
+-    ref_full_dir = os.path.join(ref_dir, ref_type)
+-
+-    if not os.path.isdir(ref_full_dir):
+-        for alt in ["analytical", "numerical", "experimental", "dns-les"]:
+-            alt_dir = os.path.join(ref_dir, alt)
+-            if os.path.isdir(alt_dir):
+-                ref_full_dir = alt_dir
+-                break
+-
+-    csv_files = sorted([f for f in os.listdir(ref_full_dir) if f.endswith(".csv")])
+-    if not csv_files:
+-        click.echo("No reference CSV files for plotting.", err=True)
+-        return
+-
+     from .readers import read_file
+-    ref_data, ref_columns = read_file(os.path.join(ref_full_dir, csv_files[0]))
+ 
+-    case_id = case["id"]
++    ref_data, ref_columns = read_file(result["ref_file"])
++    case_id = result["case_id"]
+     plot_output_dir = os.path.join(output_dir, case_id)
+     Path(plot_output_dir).mkdir(parents=True, exist_ok=True)
+ 
+@@ -421,26 +423,12 @@ def _generate_plot_base64(case_dir: str, result_file: str, result: dict) -> List
+     from .readers import read_file
+ 
+     try:
+-        case = load_case_yaml(case_dir)
+-        ref_dir = os.path.join(case_dir, "reference")
+-        ref_type = case["reference"]["type"]
+-        ref_full_dir = os.path.join(ref_dir, ref_type)
+-        if not os.path.isdir(ref_full_dir):
+-            for alt in ["analytical", "numerical", "experimental", "dns-les"]:
+-                alt_dir = os.path.join(ref_dir, alt)
+-                if os.path.isdir(alt_dir):
+-                    ref_full_dir = alt_dir
+-                    break
+-        csv_files = sorted([f for f in os.listdir(ref_full_dir) if f.endswith(".csv")])
+-        if not csv_files:
+-            return []
+-
+-        ref_data, ref_columns = read_file(os.path.join(ref_full_dir, csv_files[0]))
++        ref_data, ref_columns = read_file(result["ref_file"])
+         fields = [fr["field"] for fr in result.get("field_results", []) if "error" not in fr]
+         if not fields:
+             return []
+ 
+-        case_id = case["id"]
++        case_id = result["case_id"]
+         result_list = []
+         with tempfile.TemporaryDirectory() as tmp:
+             for field_name in fields:
+diff --git a/tools/cfdvv/compare.py b/tools/cfdvv/compare.py
+index b4dd600..04aa856 100644
+--- a/tools/cfdvv/compare.py
++++ b/tools/cfdvv/compare.py
+@@ -1,6 +1,7 @@
+ """Core comparison logic: match data points and compute error norms."""
+ 
+ import os
++import warnings
+ from typing import Dict, List, Optional, Tuple
+ 
+ import numpy as np
+@@ -50,17 +51,33 @@ def _match_by_coordinates(
+     result_values: np.ndarray,
+     ref_values: np.ndarray,
+     tolerance: float = 1e-10,
+-) -> Tuple[np.ndarray, np.ndarray]:
++    return_coverage: bool = False,
++):
+     """Match result points to reference points by coordinates.
+ 
+     For 1D profile comparisons (one varying coordinate), uses linear
+-    interpolation to map result values onto reference coordinates.
++    interpolation to map result values onto reference coordinates. Reference
++    coordinates that fall outside the range spanned by the result data are
++    excluded from the comparison: ``numpy.interp`` clamps such points to the
++    nearest endpoint value, which would compare fabricated data and can change
++    a validation verdict. The number of excluded points is reported through
++    ``return_coverage``.
++
+     For 2D+ comparisons, uses nearest-neighbor matching.
+     """
+-    if result_coords.shape == ref_coords.shape and np.allclose(result_coords, ref_coords, atol=tolerance):
++    if result_coords.shape == ref_coords.shape and np.array_equal(result_coords, ref_coords):
++        if return_coverage:
++            return result_values, ref_values, {
++                "n_reference_points": int(ref_coords.shape[0]),
++                "n_compared": int(ref_coords.shape[0]),
++                "n_outside_result_range": 0,
++                "coverage_ratio": 1.0,
++                "result_coordinate_range": None,
++            }
+         return result_values, ref_values
+ 
+-    if ref_coords.shape[1] != result_coords.shape[1]:
++    same_dimensions = ref_coords.shape[1] == result_coords.shape[1]
++    if not same_dimensions:
+         ndim = min(ref_coords.shape[1], result_coords.shape[1])
+         ref_coords = ref_coords[:, :ndim]
+         result_coords = result_coords[:, :ndim]
+@@ -78,25 +95,48 @@ def _match_by_coordinates(
+     res_varying = _varying_dims(result_coords)
+ 
+     is_1d_profile = (
+-        len(ref_varying) == 1
+-        and len(res_varying) == 1
+-        and ref_varying[0] == res_varying[0]
++        same_dimensions and len(ref_varying) == 1
++        and (not res_varying or ref_varying == res_varying)
+     )
+-    if is_1d_profile:
+-        d = ref_varying[0]
+-        if np.unique(ref_coords[:, d]).size < ref_coords.shape[0]:
+-            is_1d_profile = False
+ 
+     if is_1d_profile:
+         d = ref_varying[0]
+-        ref_sort = np.argsort(ref_coords[:, d])
+-        res_sort = np.argsort(result_coords[:, d])
++        ref_axis = ref_coords[:, d]
++        res_axis = result_coords[:, d]
++        if np.unique(res_axis).size != res_axis.size:
++            raise ValueError("Repeated result coordinates make profile interpolation ambiguous.")
++        res_lo = float(np.min(res_axis))
++        res_hi = float(np.max(res_axis))
++        # numpy.interp clamps out-of-range reference points to the endpoint
++        # value. Drop them instead of comparing fabricated data.
++        inside = (ref_axis >= res_lo) & (ref_axis <= res_hi)
++        if not inside.any():
++            raise ValueError(
++                f"The result coordinate range [{res_lo:g}, {res_hi:g}] does not contain any reference points; "
++                f"check overlap with the reference range "
++                f"[{float(np.min(ref_axis)):g}, {float(np.max(ref_axis)):g}]. "
++                "Check that the result file is expressed in the same coordinate "
++                "system and units as the reference data."
++            )
++        ref_sort = np.argsort(ref_axis[inside])
++        res_sort = np.argsort(res_axis)
+         interpolated = np.interp(
+-            ref_coords[ref_sort, d],
+-            result_coords[res_sort, d],
++            ref_axis[inside][ref_sort],
++            res_axis[res_sort],
+             result_values[res_sort],
+         )
+-        return interpolated, ref_values[ref_sort]
++        matched_res = interpolated
++        matched_ref = ref_values[inside][ref_sort]
++        if return_coverage:
++            n_compared = int(inside.sum())
++            return matched_res, matched_ref, {
++                "n_reference_points": int(ref_axis.size),
++                "n_compared": n_compared,
++                "n_outside_result_range": int(ref_axis.size - n_compared),
++                "coverage_ratio": n_compared / float(ref_axis.size),
++                "result_coordinate_range": [res_lo, res_hi],
++            }
++        return matched_res, matched_ref
+ 
+     coord_tol = max(tolerance * 10, 1e-6)
+     for coords in (ref_coords, result_coords):
+@@ -125,6 +165,15 @@ def _match_by_coordinates(
+             "(3) match the reference grid resolution from 'mesh:' in case.yaml."
+         )
+ 
++    if return_coverage:
++        n_compared = len(matched_result)
++        return np.array(matched_result), np.array(matched_ref), {
++            "n_reference_points": int(ref_coords.shape[0]),
++            "n_compared": n_compared,
++            "n_outside_result_range": 0,
++            "coverage_ratio": None,  # Nearest-neighbor pairs do not establish profile coverage.
++            "result_coordinate_range": None,
++        }
+     return np.array(matched_result), np.array(matched_ref)
+ 
+ 
+@@ -240,10 +289,23 @@ def compare_field(
+     ref_values = reference_data[:, ref_field_idx]
+     res_values = result_data[:, res_field_idx]
+ 
+-    matched_res, matched_ref = _match_by_coordinates(
+-        res_coords, ref_coords, res_values, ref_values, coord_tolerance
++    matched_res, matched_ref, coverage = _match_by_coordinates(
++        res_coords, ref_coords, res_values, ref_values, coord_tolerance,
++        return_coverage=True,
+     )
+ 
++    if coverage["n_outside_result_range"] > 0:
++        warnings.warn(
++            f"Field '{field_name}': {coverage['n_outside_result_range']} of "
++            f"{coverage['n_reference_points']} reference points lie outside the "
++            f"result coordinate range {coverage['result_coordinate_range']} "
++            f"and were excluded from the comparison "
++            f"({100.0 * coverage['coverage_ratio']:.1f}% coverage). "
++            "The reported norm applies to the covered region only.",
++            RuntimeWarning,
++            stacklevel=2,
++        )
++
+     norm_value, norm_label = compute_norm(matched_res, matched_ref, norm_type)
+     all_norms = compute_all_norms(matched_res, matched_ref)
+ 
+@@ -253,6 +315,10 @@ def compare_field(
+         "norm_value": norm_value,
+         "all_norms": all_norms,
+         "n_points": len(matched_res),
++        "n_reference_points": coverage["n_reference_points"],
++        "n_outside_result_range": coverage["n_outside_result_range"],
++        "coverage_ratio": coverage["coverage_ratio"],
++        "result_coordinate_range": coverage["result_coordinate_range"],
+         "reference_range": [float(np.min(ref_values)), float(np.max(ref_values))],
+         "result_range": [float(np.min(res_values)), float(np.max(res_values))],
+     }
+@@ -265,6 +331,7 @@ def compare_case(
+     norm_type: str = "L2",
+     tolerance: Optional[float] = None,
+     auto_generate: bool = False,
++    allow_partial: bool = False,
+ ) -> Dict:
+     """Compare user results against all reference quantities for a case.
+ 
+@@ -309,7 +376,7 @@ def compare_case(
+                 pass  # Fall through to normal reference loading
+ 
+     case_tolerances = case.get("tolerances", {})
+-    raw_tolerance = tolerance or case_tolerances.get(norm_type)
++    raw_tolerance = tolerance if tolerance is not None else case_tolerances.get(norm_type)
+     effective_tolerance = float(raw_tolerance) if raw_tolerance is not None else None
+ 
+     if reference_file:
+@@ -361,16 +428,11 @@ def compare_case(
+         }
+ 
+     quantities = case.get("quantities", [])
+-    per_quantity_norm = {}
+-    if quantities:
+-        quantity_names = [q["name"] for q in quantities]
+-        per_quantity_norm = {
+-            q["name"]: q.get("norm", norm_type) for q in quantities
+-        }
++    if not quantities:
++        quantities = [{"name": c} for c in ref_columns if c.lower() not in ("x", "y", "z")]
+ 
+     results = []
+-    passed = True
+-
++    passed = bool(quantities)
+     for quantity in quantities:
+         q_name = quantity["name"]
+         q_norm = quantity.get("norm", norm_type)
+@@ -382,7 +444,9 @@ def compare_case(
+             results.append(field_result)
+ 
+             if effective_tolerance is not None:
+-                field_passed = field_result["norm_value"] <= effective_tolerance
++                field_passed = field_result["norm_value"] <= effective_tolerance and (
++                    allow_partial or field_result["n_outside_result_range"] == 0
++                )
+                 field_result["passed"] = field_passed
+                 if not field_passed:
+                     passed = False
+@@ -394,21 +458,6 @@ def compare_case(
+             })
+             passed = False
+ 
+-    if not quantities:
+-        field_names = [c for c in ref_columns if c.lower() not in ("x", "y", "z")]
+-        for fname in field_names:
+-            try:
+-                field_result = compare_field(
+-                    result_file, ref_data, ref_columns,
+-                    field_name=fname, norm_type=norm_type,
+-                )
+-                results.append(field_result)
+-            except ValueError as e:
+-                results.append({
+-                    "field": fname,
+-                    "error": str(e),
+-                })
+-
+     return {
+         "case_id": case["id"],
+         "case_name": case["name"],
+@@ -416,5 +465,10 @@ def compare_case(
+         "ref_file": ref_file,
+         "passed": passed if effective_tolerance is not None else None,
+         "tolerance": effective_tolerance,
++        "allow_partial": allow_partial,
++        "coverage_complete": (
++            None if any(fr.get("coverage_ratio") is None and "error" not in fr for fr in results)
++            else bool(results) and all(fr.get("coverage_ratio") == 1.0 for fr in results)
++        ),
+         "field_results": results,
+     }
+diff --git a/tools/cfdvv/gci.py b/tools/cfdvv/gci.py
+index ac1096d..4a43c25 100644
+--- a/tools/cfdvv/gci.py
++++ b/tools/cfdvv/gci.py
+@@ -113,6 +113,8 @@ def compute_gci(
+         vals = []
+         for fr in comp["field_results"]:
+             if quantity_name is None or fr["field"] == quantity_name:
++                if "error" in fr or fr.get("n_outside_result_range", 0):
++                    return {"error": f"Cannot compute GCI for {fr['field']} without a valid full-profile comparison"}
+                 vals.append(fr["norm_value"])
+         if not vals:
+             vals = [0.0]
+diff --git a/tools/tests/test_coverage.py b/tools/tests/test_coverage.py
+new file mode 100644
+index 0000000..468c4fc
+--- /dev/null
++++ b/tools/tests/test_coverage.py
+@@ -0,0 +1,152 @@
++"""Regression tests for coordinate coverage in 1D profile comparisons.
++
++These tests pin the behaviour of ``_match_by_coordinates`` / ``compare_field``
++when the result data does not span the full reference coordinate range.
++Before the fix, ``numpy.interp`` clamped every out-of-range reference point to
++the nearest endpoint value: the metric was computed on fabricated data, the
++point count still reported full coverage, and a submission that simply omitted
++the region where it was wrong could score an error of exactly zero.
++"""
++
++import warnings
++
++import numpy as np
++import pytest
++
++from cfdvv.compare import _match_by_coordinates, compare_field
++
++YMAX = 0.6
++
++
++@pytest.fixture()
++def ramp_plateau():
++    """Reference profile: linear ramp to 0.6, then a plateau at 1.0."""
++    y_ref = np.round(np.linspace(0.0, 1.0, 21), 6)
++    u_ref = np.where(y_ref <= YMAX, y_ref / YMAX, 1.0)
++    return y_ref, u_ref
++
++
++@pytest.fixture()
++def write_csv(tmp_path):
++    def _write(name, y, u):
++        path = tmp_path / name
++        with open(path, "w") as f:
++            f.write("y,u\n")
++            for a, b in zip(y, u):
++                f.write(f"{a:.6f},{b:.6f}\n")
++        return str(path)
++
++    return _write
++
++
++def _ref_array(y_ref, u_ref):
++    return np.column_stack([y_ref, u_ref])
++
++
++def test_truncated_result_counts_only_covered_points(ramp_plateau, write_csv):
++    """A result that stops at y=0.6 must not be compared above y=0.6.
++
++    Before the fix this returned L2 == 0.0 because the eight reference points
++    above y=0.6 were clamped to the endpoint value 1.0, which coincides with
++    the plateau value.
++    """
++    y_ref, u_ref = ramp_plateau
++    mask = y_ref <= YMAX
++    res_csv = write_csv("truncated.csv", y_ref[mask], u_ref[mask])
++
++    with warnings.catch_warnings():
++        warnings.simplefilter("ignore", RuntimeWarning)
++        res = compare_field(res_csv, _ref_array(y_ref, u_ref), ["y", "u"], "u", norm_type="L2")
++
++    assert res["n_points"] < len(y_ref), "out-of-range reference points must not be compared"
++    assert res["n_points"] == int(mask.sum())
++    # The covered region is genuinely exact, so the norm over it is still zero;
++    # what must change is that the uncovered region is excluded and reported.
++    assert res["n_outside_result_range"] == len(y_ref) - int(mask.sum())
++    assert res["coverage_ratio"] == pytest.approx(int(mask.sum()) / len(y_ref))
++
++
++def test_out_of_range_values_are_not_fabricated(ramp_plateau):
++    """Interpolated values must only exist inside the result coordinate span."""
++    y_ref, u_ref = ramp_plateau
++    mask = y_ref <= YMAX
++    res_coords = y_ref[mask].reshape(-1, 1)
++    ref_coords = y_ref.reshape(-1, 1)
++
++    matched_res, matched_ref, cov = _match_by_coordinates(
++        res_coords, ref_coords, u_ref[mask], u_ref, return_coverage=True
++    )
++
++    assert len(matched_ref) == int(mask.sum())
++    assert cov["n_compared"] == int(mask.sum())
++    assert cov["n_outside_result_range"] == len(y_ref) - int(mask.sum())
++    # the compared reference values are exactly the ramp values, no plateau tail
++    assert np.allclose(matched_ref, u_ref[mask])
++    assert matched_res.max() <= 1.0 + 1e-12
++    assert len(np.unique(matched_res)) > 1
++
++
++def test_warning_is_emitted_for_out_of_range(ramp_plateau, write_csv):
++    y_ref, u_ref = ramp_plateau
++    mask = y_ref <= YMAX
++    res_csv = write_csv("truncated.csv", y_ref[mask], u_ref[mask])
++
++    with pytest.warns(RuntimeWarning, match="outside the result coordinate range"):
++        compare_field(res_csv, _ref_array(y_ref, u_ref), ["y", "u"], "u", norm_type="L2")
++
++
++def test_full_coverage_is_unchanged(ramp_plateau, write_csv):
++    """Regression: results spanning the whole reference range keep their norm."""
++    y_ref, u_ref = ramp_plateau
++    u_res = u_ref + 0.02
++    res_csv = write_csv("full.csv", y_ref, u_res)
++
++    with warnings.catch_warnings():
++        warnings.simplefilter("error", RuntimeWarning)
++        res = compare_field(res_csv, _ref_array(y_ref, u_ref), ["y", "u"], "u", norm_type="L2")
++
++    expected = float(np.sqrt(np.mean((u_res - u_ref) ** 2)))
++    assert res["norm_value"] == pytest.approx(expected, rel=1e-8)
++    assert res["n_points"] == len(y_ref)
++    assert res["n_outside_result_range"] == 0
++    assert res["coverage_ratio"] == pytest.approx(1.0)
++
++
++def test_no_overlap_raises(write_csv):
++    """A result in a disjoint coordinate range must fail loudly, not silently."""
++    y_ref = np.linspace(0.0, 1.0, 11)
++    u_ref = np.linspace(0.0, 1.0, 11)
++    y_res = np.linspace(2.0, 3.0, 11)
++    res_csv = write_csv("disjoint.csv", y_res, np.linspace(0.0, 1.0, 11))
++
++    with pytest.raises(ValueError, match="does not .*overlap"):
++        compare_field(res_csv, _ref_array(y_ref, u_ref), ["y", "u"], "u", norm_type="L2")
++
++
++@pytest.mark.parametrize("allow_partial,expected", [(False, 1), (True, 0)])
++def test_partial_profile_cli_gate(tmp_path, write_csv, allow_partial, expected):
++    import json
++    from click.testing import CliRunner
++    from cfdvv.cli import main
++
++    (tmp_path / "case.yaml").write_text("id: ramp\nname: Ramp\nreference: {type: analytical}\n")
++    ref = write_csv("reference.csv", [0, 1, 2], [0, 1, 1])
++    result = write_csv("computed.csv", [1, 0], [1, 0])
++    args = ["compare", str(tmp_path), "--result", result, "--reference", ref,
++            "--tolerance", "0", "--no-plot", "--json"]
++    if allow_partial:
++        args.append("--allow-partial")
++    with warnings.catch_warnings():
++        warnings.simplefilter("ignore", RuntimeWarning)
++        run = CliRunner().invoke(main, args)
++    assert run.exit_code == expected, run.output
++    report = json.loads(run.output)
++    assert report["coverage_complete"] is False
++    assert report["field_results"][0]["norm_value"] == 0
++    assert report["passed"] is allow_partial
++
++
++def test_ambiguous_computed_duplicates():
++    x = np.array([[0.], [0.], [1.]])
++    with pytest.raises(ValueError, match="Repeated"):
++        _match_by_coordinates(x, np.array([[0.], [1.]]), np.arange(3), np.arange(2))
+-- 
+2.54.0.windows.1
+

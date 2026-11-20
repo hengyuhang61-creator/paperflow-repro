@@ -120,3 +120,7 @@ Contributions should include a reproducible synthetic fixture and a test for
 the behavior changed. Do not submit credentials, private paths, production
 logs, restricted papers/figures, Fluent case/data, ICEM projects, or Simulink
 models without explicit rights review. Keep scientific claims bounded by evidence.
+
+## Independent contribution to CFD profile validation
+
+The independently published [cfd-vv-suite 1-D coverage patch](external-contributions/cfd-vv-suite-profile-coverage/README.md) addresses out-of-support endpoint clamping and misleading full-profile PASS results when a numerical velocity profile is truncated. This is a **public reviewable patch, not an upstream pull request or a merged fix**. Original upstream sources remain separately licensed and attributed.
