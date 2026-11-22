@@ -4,6 +4,10 @@ A provenance-first foundation for recording CFD, reduced-order modeling, and
 paper-to-result research workflows. **Early prototype: manifest validation
 and local artifact integrity checks are the implemented scope.**
 
+**Featured project: [cfd-profile-audit](https://github.com/hengyuhang61-creator/cfd-profile-audit)**
+
+Audit CFD profile coverage, run an offline zero-error counterexample, and follow two NASA SWBLI teaching cases.
+
 ## What works today
 
 - Installable Python package and `paperflow-repro` command (Python 3.10+).
