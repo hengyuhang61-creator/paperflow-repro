@@ -1,5 +1,7 @@
 # PaperFlow Repro — Reproducible CFD-to-Model Research Workflows
 
+> **Maintenance status: retired (2026-12-02).** This repository is retained as a historical prototype; no further independent development is planned. Active research execution and evidence-linked workflows continue in [Research Decision Engine](https://github.com/hengyuhang61-creator/research-decision-engine). Existing releases, source, and citations remain available. This notice does not imply feature-for-feature migration or GitHub archival.
+
 A provenance-first foundation for recording CFD, reduced-order modeling, and
 paper-to-result research workflows. **Early prototype: manifest validation
 and local artifact integrity checks are the implemented scope.**
